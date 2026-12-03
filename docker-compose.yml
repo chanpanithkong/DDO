@@ -1,0 +1,82 @@
+# Restaurant Management System — database, API, worker and web app.
+# Configure the image references and secrets in the root .env file.
+# Web app: http://localhost:3000; API: http://localhost:8000.
+# Containers talk to each other by service name (db, redis), never localhost.
+name: rms
+
+services:
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: restaurant_management_db
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d restaurant_management_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: always
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: always
+
+  api:
+    image: ${API_IMAGE:-jamecambo/rms-api:latest}
+    environment: &backend-env
+      APP_ENV: ${APP_ENV:-production}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DATABASE_URL: postgresql+psycopg://postgres:$${DB_PASSWORD}@db:5432/restaurant_management_db
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    # Expense receipts and background report files. Shared with the worker (it writes the report files the API serves)
+    # and kept when containers are recreated; backup.ps1 saves it together with the database.
+    volumes:
+      - uploads:/app/uploads
+    restart: always
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+        
+
+  worker:
+    image: ${WORKER_IMAGE:-jamecambo/rms-worker:latest}
+    command: celery -A app.workers.celery_app worker -B -l info
+    environment: *backend-env
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app inspect ping -d celery@$$HOSTNAME || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: always
+
+  web:
+    image: ${WEB_IMAGE:-jamecambo/rms-web:latest}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    restart: always
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  uploads:
